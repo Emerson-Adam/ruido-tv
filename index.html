@@ -63,6 +63,11 @@
     <output id="tomOut">grave ─ agudo</output>
   </div>
   <div class="linha">
+    <label for="trovao">Trovão</label>
+    <input type="range" id="trovao" min="0" max="3" value="2" step="1">
+    <output id="trovaoOut">médio</output>
+  </div>
+  <div class="linha">
     <label for="timer">Desligar em</label>
     <input type="range" id="timer" min="0" max="120" value="0" step="15">
     <output id="timerOut">nunca</output>
@@ -79,7 +84,7 @@
 'use strict';
 // ---------- Estado e persistência ----------
 const cfg = Object.assign(
-  { tipo: 'rosa', vol: 50, tom: 9000, timer: 0 },
+  { tipo: 'rosa', vol: 50, tom: 9000, timer: 0, trovao: 2 },
   JSON.parse(localStorage.getItem('ruido-cfg') || '{}')
 );
 const save = () => localStorage.setItem('ruido-cfg', JSON.stringify(cfg));
@@ -131,7 +136,9 @@ function gerarBuffers() {
         const gotas = 560;
         for (let k = 0; k < gotas; k++) {
           const inicio = Math.floor(Math.random() * (len - rate * 0.06));
-          const freq = 800 + Math.random() * 4200;
+          // 1/4 das gotas são graves: pingos em superfície, não só estalos finos
+          const freq = Math.random() < 0.25 ? 300 + Math.random() * 700
+                                            : 800 + Math.random() * 4200;
           const amp = 0.02 + Math.pow(Math.random(), 2.5) * 0.22;
           const tau = rate * (0.001 + Math.random() * 0.004);
           const durG = Math.floor(tau * 6);
@@ -185,6 +192,66 @@ function aplicarTom() {
   if (filtro) filtro.frequency.setTargetAtTime(cfg.tom, ctx.currentTime, 0.1);
 }
 
+// ---------- Trovão ----------
+// Cada trovão é sintetizado na hora: ruído marrom moldado por uma sequência
+// de "rolos" (envelopes que se sobrepõem), filtro que escurece ao longo do
+// estrondo e, quando o raio cai perto, um estalo largo no início.
+let trovaoTimer = null;
+const TROVAO_NOMES = ['desligado', 'raro', 'médio', 'frequente'];
+const TROVAO_INT = [null, [40, 90], [18, 45], [7, 20]];
+
+function tocarTrovao() {
+  const rate = ctx.sampleRate;
+  const dur = 6 + Math.random() * 5;
+  const len = Math.floor(dur * rate);
+  const perto = Math.random() < 0.35;
+  const buf = ctx.createBuffer(2, len, rate);
+  for (let ch = 0; ch < 2; ch++) {
+    const d = buf.getChannelData(ch);
+    const rolos = [];
+    let t0 = 0;
+    const n = 4 + Math.floor(Math.random() * 4);
+    for (let k = 0; k < n; k++) {
+      rolos.push({ t: t0, amp: (k === 0 ? 1 : 0.3 + Math.random() * 0.5) * Math.pow(0.85, k),
+                   tau: 0.5 + Math.random() * 1.4 });
+      t0 += 0.3 + Math.random() * 1.3;
+    }
+    let ultimo = 0;
+    for (let i = 0; i < len; i++) {
+      const t = i / rate;
+      let e = 0;
+      for (const r of rolos) if (t >= r.t) e += r.amp * Math.exp(-(t - r.t) / r.tau);
+      if (t < 0.09) e *= t / 0.09;
+      const w = Math.random() * 2 - 1;
+      ultimo = (ultimo + 0.045 * w) / 1.045;
+      let s = ultimo * 5.5 * e;
+      if (perto && t < 0.3) s += w * Math.exp(-t / 0.05) * 0.55;
+      d[i] = s;
+    }
+  }
+  const src = ctx.createBufferSource();
+  src.buffer = buf;
+  const f = ctx.createBiquadFilter();
+  f.type = 'lowpass'; f.Q.value = 0.4;
+  const agora = ctx.currentTime;
+  f.frequency.setValueAtTime(perto ? 2400 : 480, agora);
+  f.frequency.exponentialRampToValueAtTime(85, agora + dur * 0.8);
+  const g = ctx.createGain();
+  g.gain.value = perto ? 0.9 : 0.35 + Math.random() * 0.3;
+  // entra direto no ganho mestre: o controle de tonalidade não abafa o trovão
+  src.connect(f); f.connect(g); g.connect(gain);
+  src.start();
+  src.stop(agora + dur + 0.1);
+}
+
+function agendarTrovao() {
+  if (trovaoTimer) { clearTimeout(trovaoTimer); trovaoTimer = null; }
+  if (!ctx || !tocando || cfg.tipo !== 'chuva' || cfg.trovao === 0) return;
+  const [a, b] = TROVAO_INT[cfg.trovao];
+  trovaoTimer = setTimeout(() => { tocarTrovao(); agendarTrovao(); },
+                           (a + Math.random() * (b - a)) * 1000);
+}
+
 let tocando = false;
 function ligar() {
   if (!ctx) iniciarAudio();
@@ -193,12 +260,14 @@ function ligar() {
   tocarTipo(cfg.tipo, false);
   gain.gain.setTargetAtTime(volReal(), ctx.currentTime, 0.4);
   agendarTimer();
+  agendarTrovao();
   atualizarPlay();
 }
 function desligar() {
   tocando = false;
   if (gain) gain.gain.setTargetAtTime(0, ctx.currentTime, 0.3);
   if (fimTimer) { clearTimeout(fimTimer); fimTimer = null; }
+  if (trovaoTimer) { clearTimeout(trovaoTimer); trovaoTimer = null; }
   atualizarPlay();
 }
 function agendarTimer() {
@@ -229,6 +298,7 @@ for (const b of $('tipos').querySelectorAll('button')) {
     cfg.tipo = b.dataset.tipo; save();
     $('tipos').querySelectorAll('button').forEach(x => x.classList.toggle('ativo', x === b));
     if (tocando) tocarTipo(cfg.tipo, true);
+    agendarTrovao();
   });
 }
 
@@ -250,6 +320,14 @@ $('tom').addEventListener('input', e => {
   tomLabel(); aplicarTom();
 });
 tomLabel();
+
+$('trovao').value = cfg.trovao;
+function trovaoLabel() { $('trovaoOut').textContent = TROVAO_NOMES[cfg.trovao]; }
+$('trovao').addEventListener('input', e => {
+  cfg.trovao = +e.target.value; save();
+  trovaoLabel(); agendarTrovao();
+});
+trovaoLabel();
 
 $('timer').value = cfg.timer;
 function timerLabel() {
@@ -285,6 +363,12 @@ function acordar() {
 }
 for (const ev of ['keydown', 'pointermove', 'pointerdown']) window.addEventListener(ev, acordar);
 acordar();
+
+// Chuva natural não é constante: a intensidade oscila devagar, como rajadas
+setInterval(() => {
+  if (ctx && tocando && cfg.tipo === 'chuva' && fonteAtual)
+    fonteAtual.g.gain.setTargetAtTime(0.8 + Math.random() * 0.35, ctx.currentTime, 2.5);
+}, 5000);
 </script>
 </body>
 </html>
