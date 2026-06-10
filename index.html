@@ -49,6 +49,7 @@
     <button data-tipo="branco">Branco</button>
     <button data-tipo="rosa" class="ativo">Rosa</button>
     <button data-tipo="marrom">Marrom</button>
+    <button data-tipo="chuva">Chuva</button>
   </div>
 
   <div class="linha">
@@ -90,15 +91,23 @@ const buffers = {};
 // 8 segundos estéreo de cada tipo, em loop — longo o bastante p/ não se perceber a emenda
 function gerarBuffers() {
   const rate = ctx.sampleRate, len = rate * 8;
-  for (const tipo of ['branco', 'rosa', 'marrom']) {
+  for (const tipo of ['branco', 'rosa', 'marrom', 'chuva']) {
     const buf = ctx.createBuffer(2, len, rate);
     for (let ch = 0; ch < 2; ch++) {
       const d = buf.getChannelData(ch);
       let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, ultimo = 0;
+      // chuva: passa-banda simples (passa-altas 350 Hz dentro de passa-baixas 4,5 kHz)
+      let lpA = 0, lpB = 0;
+      const cA = 1 - Math.exp(-2 * Math.PI * 4500 / rate);
+      const cB = 1 - Math.exp(-2 * Math.PI * 350 / rate);
       for (let i = 0; i < len; i++) {
         const w = Math.random() * 2 - 1;
         if (tipo === 'branco') {
           d[i] = w * 0.35;
+        } else if (tipo === 'chuva') {
+          lpA += cA * (w - lpA);
+          lpB += cB * (lpA - lpB);
+          d[i] = (lpA - lpB) * 1.5;
         } else if (tipo === 'rosa') {
           // filtro de Paul Kellet: ruído 1/f
           b0 = 0.99886 * b0 + w * 0.0555179;
@@ -113,6 +122,22 @@ function gerarBuffers() {
           // marrom: integração com vazamento (1/f²)
           ultimo = (ultimo + 0.02 * w) / 1.02;
           d[i] = ultimo * 2.8;
+        }
+      }
+      // gotas individuais por cima do chiado: senoides amortecidas curtas,
+      // com frequência, volume e duração sorteados — cada canal recebe um
+      // padrão diferente, o que dá largura estéreo natural
+      if (tipo === 'chuva') {
+        const gotas = 560;
+        for (let k = 0; k < gotas; k++) {
+          const inicio = Math.floor(Math.random() * (len - rate * 0.06));
+          const freq = 800 + Math.random() * 4200;
+          const amp = 0.02 + Math.pow(Math.random(), 2.5) * 0.22;
+          const tau = rate * (0.001 + Math.random() * 0.004);
+          const durG = Math.floor(tau * 6);
+          const om = 2 * Math.PI * freq / rate;
+          for (let t = 0; t < durG; t++)
+            d[inicio + t] += amp * Math.sin(om * t) * Math.exp(-t / tau);
         }
       }
     }
