@@ -1,0 +1,265 @@
+<!DOCTYPE html>
+<html lang="pt-BR">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Gerador de Ruído</title>
+<style>
+  :root { --accent: #5b9dff; --fg: #dfe8f5; --dim: #6b7689; }
+  html, body { margin: 0; height: 100%; background: #05070c; color: var(--fg);
+    font-family: 'Segoe UI', system-ui, sans-serif; overflow: hidden; }
+  #app { height: 100%; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; gap: 4vh; transition: opacity 1.2s; }
+  #app.escuro { opacity: 0.04; }
+
+  h1 { font-size: 3.2vh; font-weight: 300; letter-spacing: 4px; color: var(--dim);
+    margin: 0; text-transform: uppercase; }
+
+  .tipos { display: flex; gap: 2vw; }
+  .tipos button {
+    font-size: 2.8vh; padding: 2.2vh 3.5vw; border-radius: 14px;
+    background: #10141f; color: var(--fg); border: 2px solid #232a3a; cursor: pointer;
+  }
+  .tipos button.ativo { border-color: var(--accent); background: #16203a;
+    box-shadow: 0 0 25px rgba(91,157,255,.25); }
+
+  .linha { display: flex; align-items: center; gap: 2vw; width: 70vw; max-width: 900px; }
+  .linha label { width: 18vw; min-width: 140px; font-size: 2.4vh; color: var(--dim);
+    text-align: right; }
+  .linha output { width: 9vw; min-width: 70px; font-size: 2.4vh; font-variant-numeric: tabular-nums; }
+  input[type=range] { flex: 1; height: 2.6vh; accent-color: var(--accent); cursor: pointer; }
+
+  #play {
+    font-size: 3.4vh; padding: 2.4vh 7vw; border-radius: 100px; cursor: pointer;
+    background: var(--accent); color: #04111f; border: none; font-weight: 600;
+  }
+  #play.tocando { background: #1d2536; color: var(--fg); border: 2px solid #2c3650; }
+
+  .tipos button:focus-visible, input:focus-visible, #play:focus-visible {
+    outline: 4px solid #fff; outline-offset: 3px;
+  }
+  #rodape { font-size: 1.9vh; color: #3c4356; text-align: center; line-height: 1.6; }
+</style>
+</head>
+<body>
+<div id="app">
+  <h1>Gerador de Ruído</h1>
+
+  <div class="tipos" id="tipos">
+    <button data-tipo="branco">Branco</button>
+    <button data-tipo="rosa" class="ativo">Rosa</button>
+    <button data-tipo="marrom">Marrom</button>
+  </div>
+
+  <div class="linha">
+    <label for="vol">Volume</label>
+    <input type="range" id="vol" min="0" max="100" value="50">
+    <output id="volOut">50%</output>
+  </div>
+  <div class="linha">
+    <label for="tom">Tonalidade</label>
+    <input type="range" id="tom" min="200" max="12000" value="9000" step="100">
+    <output id="tomOut">grave ─ agudo</output>
+  </div>
+  <div class="linha">
+    <label for="timer">Desligar em</label>
+    <input type="range" id="timer" min="0" max="120" value="0" step="15">
+    <output id="timerOut">nunca</output>
+  </div>
+
+  <button id="play">▶ &nbsp;Tocar</button>
+
+  <div id="rodape">
+    setas do controle: navegar e ajustar &nbsp;·&nbsp; OK/Enter: selecionar<br>
+    a tela escurece sozinha depois de 15 s sem uso — qualquer tecla acende
+  </div>
+</div>
+<script>
+'use strict';
+// ---------- Estado e persistência ----------
+const cfg = Object.assign(
+  { tipo: 'rosa', vol: 50, tom: 9000, timer: 0 },
+  JSON.parse(localStorage.getItem('ruido-cfg') || '{}')
+);
+const save = () => localStorage.setItem('ruido-cfg', JSON.stringify(cfg));
+
+// ---------- Áudio ----------
+let ctx = null, gain = null, filtro = null, fonteAtual = null, fimTimer = null;
+const buffers = {};
+
+// 8 segundos estéreo de cada tipo, em loop — longo o bastante p/ não se perceber a emenda
+function gerarBuffers() {
+  const rate = ctx.sampleRate, len = rate * 8;
+  for (const tipo of ['branco', 'rosa', 'marrom']) {
+    const buf = ctx.createBuffer(2, len, rate);
+    for (let ch = 0; ch < 2; ch++) {
+      const d = buf.getChannelData(ch);
+      let b0 = 0, b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0, b6 = 0, ultimo = 0;
+      for (let i = 0; i < len; i++) {
+        const w = Math.random() * 2 - 1;
+        if (tipo === 'branco') {
+          d[i] = w * 0.35;
+        } else if (tipo === 'rosa') {
+          // filtro de Paul Kellet: ruído 1/f
+          b0 = 0.99886 * b0 + w * 0.0555179;
+          b1 = 0.99332 * b1 + w * 0.0750759;
+          b2 = 0.96900 * b2 + w * 0.1538520;
+          b3 = 0.86650 * b3 + w * 0.3104856;
+          b4 = 0.55000 * b4 + w * 0.5329522;
+          b5 = -0.7616 * b5 - w * 0.0168980;
+          d[i] = (b0 + b1 + b2 + b3 + b4 + b5 + b6 + w * 0.5362) * 0.075;
+          b6 = w * 0.115926;
+        } else {
+          // marrom: integração com vazamento (1/f²)
+          ultimo = (ultimo + 0.02 * w) / 1.02;
+          d[i] = ultimo * 2.8;
+        }
+      }
+    }
+    buffers[tipo] = buf;
+  }
+}
+
+function iniciarAudio() {
+  ctx = new (window.AudioContext || window.webkitAudioContext)();
+  gerarBuffers();
+  filtro = ctx.createBiquadFilter();
+  filtro.type = 'lowpass';
+  filtro.Q.value = 0.3;
+  gain = ctx.createGain();
+  gain.gain.value = 0;
+  filtro.connect(gain);
+  gain.connect(ctx.destination);
+  aplicarTom();
+}
+
+function tocarTipo(tipo, fade) {
+  const fonte = ctx.createBufferSource();
+  fonte.buffer = buffers[tipo];
+  fonte.loop = true;
+  // troca com crossfade: a fonte antiga sai suave, a nova entra suave
+  const g = ctx.createGain();
+  g.gain.setValueAtTime(0.0001, ctx.currentTime);
+  g.gain.exponentialRampToValueAtTime(1, ctx.currentTime + (fade ? 0.6 : 0.05));
+  fonte.connect(g); g.connect(filtro);
+  fonte.start();
+  if (fonteAtual) {
+    const antiga = fonteAtual;
+    antiga.g.gain.setTargetAtTime(0.0001, ctx.currentTime, 0.2);
+    antiga.fonte.stop(ctx.currentTime + 1);
+  }
+  fonteAtual = { fonte, g };
+}
+
+const volReal = () => Math.pow(cfg.vol / 100, 1.8) * 0.9; // curva perceptual
+
+function aplicarVolume(suave) {
+  if (gain) gain.gain.setTargetAtTime(tocando ? volReal() : 0, ctx.currentTime, suave ? 0.15 : 0.02);
+}
+function aplicarTom() {
+  if (filtro) filtro.frequency.setTargetAtTime(cfg.tom, ctx.currentTime, 0.1);
+}
+
+let tocando = false;
+function ligar() {
+  if (!ctx) iniciarAudio();
+  if (ctx.state === 'suspended') ctx.resume();
+  tocando = true;
+  tocarTipo(cfg.tipo, false);
+  gain.gain.setTargetAtTime(volReal(), ctx.currentTime, 0.4);
+  agendarTimer();
+  atualizarPlay();
+}
+function desligar() {
+  tocando = false;
+  if (gain) gain.gain.setTargetAtTime(0, ctx.currentTime, 0.3);
+  if (fimTimer) { clearTimeout(fimTimer); fimTimer = null; }
+  atualizarPlay();
+}
+function agendarTimer() {
+  if (fimTimer) { clearTimeout(fimTimer); fimTimer = null; }
+  if (cfg.timer > 0 && tocando) {
+    // fade final de 60 s antes de parar
+    fimTimer = setTimeout(() => {
+      gain.gain.setTargetAtTime(0, ctx.currentTime, 20);
+      setTimeout(desligar, 65000);
+    }, cfg.timer * 60000 - 60000);
+  }
+}
+
+// ---------- Interface ----------
+const $ = id => document.getElementById(id);
+const playBtn = $('play');
+
+function atualizarPlay() {
+  playBtn.textContent = tocando ? '⏸  Pausar' : '▶  Tocar';
+  playBtn.classList.toggle('tocando', tocando);
+}
+playBtn.addEventListener('click', () => tocando ? desligar() : ligar());
+
+for (const b of $('tipos').querySelectorAll('button')) {
+  if (b.dataset.tipo === cfg.tipo) b.classList.add('ativo');
+  else b.classList.remove('ativo');
+  b.addEventListener('click', () => {
+    cfg.tipo = b.dataset.tipo; save();
+    $('tipos').querySelectorAll('button').forEach(x => x.classList.toggle('ativo', x === b));
+    if (tocando) tocarTipo(cfg.tipo, true);
+  });
+}
+
+$('vol').value = cfg.vol;
+$('vol').addEventListener('input', e => {
+  cfg.vol = +e.target.value; save();
+  $('volOut').textContent = cfg.vol + '%';
+  aplicarVolume(true);
+});
+$('volOut').textContent = cfg.vol + '%';
+
+$('tom').value = cfg.tom;
+function tomLabel() {
+  const f = cfg.tom;
+  $('tomOut').textContent = f < 1500 ? 'grave' : f < 5000 ? 'médio' : f < 10000 ? 'claro' : 'aberto';
+}
+$('tom').addEventListener('input', e => {
+  cfg.tom = +e.target.value; save();
+  tomLabel(); aplicarTom();
+});
+tomLabel();
+
+$('timer').value = cfg.timer;
+function timerLabel() {
+  $('timerOut').textContent = cfg.timer === 0 ? 'nunca' : cfg.timer + ' min';
+}
+$('timer').addEventListener('input', e => {
+  cfg.timer = +e.target.value; save();
+  timerLabel(); agendarTimer();
+});
+timerLabel();
+
+// ---------- Navegação por controle remoto (setas + OK) ----------
+const focaveis = () => [...document.querySelectorAll('button, input[type=range]')];
+document.body.addEventListener('keydown', e => {
+  const lista = focaveis();
+  let i = lista.indexOf(document.activeElement);
+  if (e.key === 'ArrowDown' || (e.key === 'ArrowRight' && document.activeElement.tagName !== 'INPUT')) {
+    e.preventDefault(); lista[Math.min(i + 1, lista.length - 1)].focus();
+  } else if (e.key === 'ArrowUp' || (e.key === 'ArrowLeft' && document.activeElement.tagName !== 'INPUT')) {
+    e.preventDefault(); lista[Math.max(i - 1, 0)].focus();
+  }
+});
+playBtn.focus();
+
+// ---------- Escurecimento automático ----------
+let escTimer = null;
+function acordar() {
+  document.getElementById('app').classList.remove('escuro');
+  clearTimeout(escTimer);
+  escTimer = setTimeout(() => {
+    if (tocando) document.getElementById('app').classList.add('escuro');
+  }, 15000);
+}
+for (const ev of ['keydown', 'pointermove', 'pointerdown']) window.addEventListener(ev, acordar);
+acordar();
+</script>
+</body>
+</html>
